@@ -1,24 +1,6 @@
 #!/usr/bin/env bash
-# Stage a built add-in for the MSI (and the manual-install zips).
-#
-#   installer/stage.sh <year> [configuration]     e.g. installer/stage.sh 2026
-#
-# Copies the GanttIt.Revit build output of "Release R25" / "Release R26" /
-# "Release R27" (or the configuration given) into installer/stage/<year>/,
-# laid out exactly like
-# %AppData%\Autodesk\Revit\Addins\<year>\ — the same layout as build.yml's
-# "Stage add-in" step for the Debug artifacts, minus the XML doc files:
-#
-#   installer/stage/<year>/GanttIt.addin
-#   installer/stage/<year>/GanttIt/GanttIt.Revit.dll, GanttIt.Core.dll, *.pdb,
-#                                  GanttIt.Revit.deps.json, Resources/icons/…,
-#                                  fr/ es/ de/ (UI satellite assemblies)
-#
-# Product.wxs packs installer/stage/2025/, 2026/ and 2027/, naming each file
-# explicitly (inspect-msi.ps1 -Stage checks the staged set against that list).
-# Run `dotnet build GanttIt.sln -c "Release R26"` (and R25, R27) first. Works in Git
-# Bash on Windows and on Linux. Re-running replaces the year's stage folder.
-
+# Stage a complete per-year installation for both WiX and manual installs.
+# R27 is native .NET 10. Earlier years use the CLR selected by Revit at startup.
 set -euo pipefail
 
 year="${1:?usage: installer/stage.sh <2025|2026|2027> [configuration]}"
@@ -40,15 +22,32 @@ if [[ ! -f "$out/GanttIt.Revit.dll" || ! -f "$out/GanttIt.addin" ]]; then
 fi
 
 rm -rf "$dest"
-mkdir -p "$dest/GanttIt"
-cp "$out/GanttIt.addin" "$dest/"
-cp -r "$out/." "$dest/GanttIt/"
-rm "$dest/GanttIt/GanttIt.addin"
-# Ship the PDBs, not the XML doc files (GanttIt.Core.xml): an <name>.xml next
-# to a <name>.dll is IntelliSense documentation, of no use to Revit.
-for dll in "$dest"/GanttIt/*.dll; do
-  rm -f "${dll%.dll}.xml"
-done
+app="$dest/GanttIt"
+mkdir -p "$app"
+copy_build() {
+  local source="$1" target="$2"
+  mkdir -p "$target"
+  cp -r "$source/." "$target/"
+  rm "$target/GanttIt.addin"
+  for dll in "$target"/*.dll; do rm -f "${dll%.dll}.xml"; done
+}
+
+if [[ "$year" == 2027 ]]; then
+  cp "$out/GanttIt.addin" "$dest/"
+  copy_build "$out" "$app"
+else
+  # The API package version stays tied to the Revit year on both builds.
+  flags=(-c "$config" --nologo "-p:GanttItVersion=${GANTTIT_VERSION:-}")
+  dotnet build "$root/installer/smart/Loader.csproj" "${flags[@]}"
+  dotnet build "$root/src/GanttIt.Revit/GanttIt.Revit.csproj" "${flags[@]}" -p:RevitTargetFramework=net10.0-windows
+  cp "$root/installer/smart/bin/$config/net8.0-windows/GanttIt.Loader.dll" "$app/"
+  copy_build "$out" "$app/net8"
+  copy_build "$root/src/GanttIt.Revit/bin/$config/net10.0-windows" "$app/net10"
+  sed -e 's/GanttIt\.Revit\.dll/GanttIt.Loader.dll/g' \
+      -e 's/GanttIt\.Revit\.App/DesignsOS.Revit.RuntimeLoader/g' "$out/GanttIt.addin" > "$dest/GanttIt.addin"
+  grep -Fq 'GanttIt.Loader.dll</Assembly>' "$dest/GanttIt.addin"
+  grep -Fq 'DesignsOS.Revit.RuntimeLoader</FullClassName>' "$dest/GanttIt.addin"
+fi
 
 echo "staged $config -> installer/stage/$year"
 (cd "$dest" && find . -type f | sort)
